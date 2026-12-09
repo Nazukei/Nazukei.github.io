@@ -2,6 +2,12 @@
 
 Application de musculation et de course pour navigateur mobile et ordinateur. Les données sont enregistrées dans le navigateur. La synchronisation sur un projet Supabase est facultative.
 
+## Versions publiées
+
+Le raccourci de l’écran d’accueil qui ouvre la racine du site charge la V2 à la même adresse. À la première ouverture en ligne, la V2 migre les données V1 présentes dans ce navigateur sur ce domaine. [Ouvrir Suivi Sportif V2](https://nazukei.github.io/)
+
+La V1 est conservée à l’identique sous `/v1/` et utilise son stockage V1. Pour récupérer dans la V2 une séance saisie ensuite dans la V1, exportez-la depuis la V1 et fusionnez la sauvegarde dans la V2. [Ouvrir Suivi Muscu V1](https://nazukei.github.io/v1/)
+
 ## Démarrer
 
 Sur GitHub Pages, l’application se lance depuis la racine du site. Aucun build ni compte ne sont nécessaires. Sur Android, ouvrez le site dans Chrome, puis choisissez **Installer l’application** ou **Ajouter à l’écran d’accueil**. Après une première ouverture réussie en ligne, l’application et ses ressources sont utilisables hors connexion.
