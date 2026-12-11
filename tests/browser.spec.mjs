@@ -1,7 +1,7 @@
 import {test, expect} from "@playwright/test";
 import {OLD} from "./fixture.mjs";
-import {KEY,LEGACY,ORIGINAL} from "../app/data.mjs";
-import {HYBRID} from "../app/training.mjs";
+import {KEY,LEGACY,LEGACY_PROGRAM,ORIGINAL,draftKey} from "../app/data.mjs";
+import {HYBRID,phasesFor,planEntries} from "../app/training.mjs";
 
 const stored = (page) => page.evaluate((key) => JSON.parse(localStorage.getItem(key)),KEY);
 const go = (page,label) => page.getByRole("navigation").getByRole("button",{name:label}).click();
@@ -208,6 +208,138 @@ test("agenda 16 semaines, report, course avec reprise de phase et sauvegarde",as
   expect(runs[0]).toMatchObject({partial:true,distance:2,moving:540,rpe:7,note:"Sortie fictive"});
   await go(page,"Progression");
   await expect(page.getByRole("heading",{name:"Records sur 5 km et 10 km"})).toBeVisible();
+});
+
+test("course programmée depuis la rotation et navigation jusqu’à la compétition",async ({page}) => {
+  await page.clock.install({time:new Date("2027-01-12T12:00:00")});
+  await seed(page);
+  const upcoming = page.getByRole("region",{name:"Prochaine course programmée"});
+  await expect(upcoming).toContainText("Fractionné · Aujourd’hui");
+  await page.getByRole("button",{name:"Course programmée",exact:true}).click();
+  const panel = page.getByRole("dialog",{name:"Course programmée"});
+  const week = panel.getByLabel("Semaine de préparation");
+  await expect(panel).toContainText("Semaine actuelle 5 sur 16");
+  await expect(panel).toContainText("81 jours avant le 10 km");
+  await expect(week).toHaveValue("2027-01-11");
+  await expect(week.locator("option").filter({hasText:/^Semaine \d/})).toHaveCount(16);
+  await week.selectOption("2027-03-22");
+  await expect(panel.getByRole("article").filter({hasText:"Sortie longue"})).toContainText("60:00–65:00");
+  await week.selectOption("2027-03-29");
+  const race = panel.getByRole("article").filter({hasText:"Compétition 10 km"});
+  await expect(race).toContainText("sam. 3 avr. 2027");
+  await expect(race.getByRole("button",{name:"Reporter à aujourd’hui"})).toHaveCount(0);
+  await race.getByRole("button",{name:"Ouvrir",exact:true}).click();
+  const run = page.locator(".run-card");
+  await expect(run).toContainText("Durée libre");
+  await run.getByText("Données de la sortie",{exact:true}).click();
+  await expect(run.getByLabel("Distance (km)")).toHaveValue("10");
+  await page.getByRole("button",{name:"Course libre",exact:true}).click();
+  await expect(run).toContainText("Course libre");
+  await expect(run.getByLabel("Durée (min)",{exact:true})).toHaveValue("20");
+  await expect(page.getByLabel("Programme actif")).toHaveValue(LEGACY_PROGRAM);
+});
+
+test("report individuel, choix explicite pour un ancien brouillon et sauvegarde des données V2",async ({page}) => {
+  await page.clock.install({time:new Date("2027-01-13T12:00:00")});
+  await seed(page);
+  const key = draftKey(HYBRID,"run","","w5-quality");
+  const oldConfig = {type:"Fractionné",count:2,work:6,recovery:3,warm:8,cool:4};
+  const before = await stored(page);
+  const profile = before.profiles[0];
+  const hybrid = profile.programs.find((prog) => prog.id === HYBRID);
+  profile.runDrafts[key] = {id:"ancien-fractionne",programId:HYBRID,eventId:"w5-quality",
+    config:oldConfig,phases:phasesFor(oldConfig),status:"ready",index:0,since:null,end:null,
+    elapsed:0,remaining:0,pains:[],fields:{date:"2027-01-12",surface:"Tapis",distance:"",duration:"",
+      moving:"",hr:"",hrMax:"",rpe:"",note:"Note du brouillon V2"}};
+  await page.evaluate(({storageKey,backup}) => localStorage.setItem(storageKey,JSON.stringify(backup)),{storageKey:KEY,backup:before});
+  await page.reload();
+  await page.getByRole("button",{name:"Course libre",exact:true}).click();
+  const run = page.locator(".run-card");
+  await run.getByLabel("Durée (min)",{exact:true}).fill("32");
+  await page.getByRole("button",{name:"Course programmée",exact:true}).click();
+  const panel = page.getByRole("dialog",{name:"Course programmée"});
+  const interval = panel.getByRole("article").filter({hasText:"Fractionné"});
+  await expect(interval).toContainText("Manquée");
+  page.once("dialog",(dialog) => dialog.accept());
+  await interval.getByRole("button",{name:"Reporter à aujourd’hui"}).click();
+  await expect(run).toContainText("Les paramètres de ce brouillon diffèrent");
+  await expect(run).toContainText("Effort rapide · 5 × 1:00 · 7–8 / 10");
+  await expect(run.getByRole("button",{name:"Démarrer la course"})).toHaveCount(0);
+  expect((await stored(page)).profiles[0].runDrafts[key].config).toEqual(oldConfig);
+  await run.getByRole("button",{name:"Utiliser les paramètres du brouillon"}).click();
+  await expect(run.getByLabel("Intervalles",{exact:true})).toHaveValue("2");
+  await run.getByRole("button",{name:"Recharger les paramètres programmés"}).click();
+  for (const [label,value] of [["Échauffement (min)","10"],["Intervalles","5"],["Effort (min)","1"],
+    ["Récupération (min)","1"],["Retour au calme (min)","8"]]) {
+    await expect(run.getByLabel(label,{exact:true})).toHaveValue(value);
+  }
+  await expect(run).toContainText("Durée totale · 27:00");
+  await expect(run).toContainText("Retour au calme · 3–4 / 10");
+  await run.getByText("Données de la sortie",{exact:true}).click();
+  await expect(run.getByLabel("Observations de course")).toHaveValue("Note du brouillon V2");
+  await expect(run.getByLabel("Terrain")).toHaveValue("Tapis");
+  await expect(run.getByLabel("Date",{exact:true})).toHaveValue("2027-01-13");
+  const after = await stored(page);
+  const updated = after.profiles[0].programs.find((prog) => prog.id === HYBRID);
+  expect(updated.adjustments).toEqual({"w5-quality":{date:"2027-01-13",origin:"2027-01-12"}});
+  expect(planEntries(updated).filter((entry) => entry.week > 5)).toEqual(planEntries(hybrid).filter((entry) => entry.week > 5));
+  expect(after.profiles[0].history).toEqual(profile.history);
+  expect(after.profiles[1]).toEqual(before.profiles[1]);
+  expect(after.profiles[0].runDrafts.libre.config.minutes).toBe(32);
+  expect(await page.evaluate((storageKey) => localStorage.getItem(storageKey),ORIGINAL)).toBe(JSON.stringify(OLD));
+  await page.reload();
+  const upcoming = page.getByRole("region",{name:"Prochaine course programmée"});
+  await expect(upcoming).toContainText("Fractionné · Aujourd’hui");
+  await upcoming.getByRole("button",{name:"Voir dans le programme"}).click();
+  await expect(interval).toContainText("Reportée du mar. 12 janv. 2027");
+  await interval.getByRole("button",{name:"Ouvrir",exact:true}).click();
+  await expect(run.getByLabel("Intervalles",{exact:true})).toHaveValue("5");
+});
+
+test("séance préparatoire indépendante du plan, petits écrans et enregistrement hors connexion",async ({page,context}) => {
+  await page.setViewportSize({width:320,height:740});
+  await page.clock.install({time:new Date("2026-12-11T12:00:00")});
+  await seed(page);
+  await page.evaluate(async () => { await navigator.serviceWorker.ready; });
+  await expect.poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller))).toBe(true);
+  await context.setOffline(true);
+  const before = await stored(page);
+  await page.getByRole("button",{name:"Course programmée",exact:true}).click();
+  const panel = page.getByRole("dialog",{name:"Course programmée"});
+  await expect(panel).toContainText("Début du programme le lun. 14 déc. 2026");
+  await panel.getByRole("button",{name:"+ Ajouter une séance préparatoire"}).click();
+  const form = page.getByRole("dialog",{name:"Ajouter une séance préparatoire"});
+  const date = form.getByLabel("Date",{exact:true});
+  await expect(date).toHaveAttribute("max","2026-12-13");
+  await date.fill("2026-12-14");
+  await form.getByRole("button",{name:"Ajouter au planning"}).click();
+  await expect(form).toBeVisible();
+  await date.fill("2026-12-11");
+  await form.getByLabel("Type de sortie").selectOption("Fractionné");
+  await form.getByLabel("Intervalles",{exact:true}).fill("3");
+  await form.getByLabel("Effort (min)",{exact:true}).fill("1.5");
+  await form.getByRole("button",{name:"Ajouter au planning"}).click();
+  await expect(panel.getByLabel("Semaine de préparation")).toHaveValue("preparation");
+  const entry = panel.getByRole("article").filter({hasText:"Fractionné"});
+  await expect(entry).toContainText("3 × 1.5 min");
+  expect(await panel.evaluate((node) => node.scrollWidth)).toBeLessThanOrEqual(await panel.evaluate((node) => node.clientWidth));
+  await page.reload();
+  await expect(page.getByRole("region",{name:"Prochaine course programmée"})).toContainText("Séance préparatoire");
+  await page.getByRole("button",{name:"Voir dans le programme"}).click();
+  await entry.getByRole("button",{name:"Ouvrir",exact:true}).click();
+  const run = page.locator(".run-card");
+  await expect(run).toContainText("Course programmée · Séance préparatoire");
+  await expect(run.getByLabel("Récupération (min)",{exact:true})).toHaveValue("2");
+  await run.getByText("Données de la sortie",{exact:true}).click();
+  await run.getByLabel("Durée réelle (min)").fill("25");
+  await run.getByRole("button",{name:"Enregistrer la sortie"}).click();
+  await expect(page.getByRole("region",{name:"Prochaine course programmée"})).toContainText("mar. 15 déc. 2026");
+  const after = (await stored(page)).profiles[0];
+  const hybrid = after.programs.find((prog) => prog.id === HYBRID);
+  expect(after.activeProgram).toBe(LEGACY_PROGRAM);
+  expect(after.runs).toMatchObject([{programId:HYBRID,eventId:hybrid.events[0].id,seconds:1500}]);
+  expect(planEntries(hybrid).filter((item) => item.week)).toEqual(
+    planEntries(before.profiles[0].programs.find((prog) => prog.id === HYBRID)));
 });
 
 test("export et import fichier/texte, confirmation, thèmes et dimensions",async ({page}) => {

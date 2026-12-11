@@ -248,7 +248,10 @@ input::placeholder, textarea::placeholder {color:var(--muted); opacity:.78}
 .runner-phase {font-size:clamp(1.7rem,7vw,2.4rem); font-weight:800; text-align:center}
 .runner-time {font-size:clamp(4.5rem,24vw,7.5rem); letter-spacing:0}
 .runner-meta, .runner-next {text-align:center; min-height:1.4em}
+.run-card {scroll-margin-top:68px}
 .run-card .button-row > .btn {flex:1}
+.run-intensities {margin:0; padding-inline-start:1.3em; color:var(--muted)}
+.schedule-context {margin:0}
 .agenda-forecast.today {border-color:var(--accent)}
 .agenda-entry {margin-top:7px; padding-top:7px; border-top:1px solid var(--line)}
 .agenda-entry .button-row {margin-top:5px}

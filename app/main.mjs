@@ -5,7 +5,7 @@ import {
   resolveMovement, setupKey, uid,
 } from "./data.mjs";
 import {
-  HYBRID, RACE, RUN_DEFAULTS, START, STATUS, addDays, daysBetween,
+  HYBRID, RACE, RUN_DEFAULTS, START, STATUS, WEEK_PLAN, addDays, daysBetween,
   isHybrid, isoDate, monday, movementId, parseReps, phasesFor, planConflict,
   planEntries, repsPat, runConfig, targetLabel, targetSets, totalSeconds,
 } from "./training.mjs";
@@ -1006,17 +1006,20 @@ function viewToday() {
     hero.append(rotation);
   }
   const quick = element("div", "", "button-row");
+  const preparation = runningProgram(p);
   quick.append(button("Course libre", () => {
     currentRunKey = "libre";
     openRunDraft(p, currentRunKey, null, null);
     render();
   }));
+  if (preparation) quick.append(button("Course programmée", () => scheduledRunSheet(preparation.id)));
   const inProgress = Object.entries(p.runDrafts).filter(([,draft]) => draft.status !== "ready");
   for (const [key,draft] of inProgress) if (key !== currentRunKey) {
     quick.append(button("Reprendre · " + draft.config.type, () => { currentRunKey = key; render(); }));
   }
   hero.append(quick);
   wrap.append(hero);
+  if (preparation) wrap.append(nextScheduledRun(p,preparation));
   if (!program.sessions.length && program.mode === "rotation") {
     const empty = element("div", "", "card stack");
     empty.append(button("Ajouter mes séances", () => navigate("reglages"), "btn btn-primary"),
@@ -1314,13 +1317,22 @@ function plainSets(sets) {
 
 function openRunDraft(p,key,program,entry) {
   if (p.runDrafts[key]) return;
-  const config = entry ? runConfig(entry,{...RUN_DEFAULTS,...p.settings.runIntervals}) : {type:"Footing facile",minutes:20};
+  const config = entry ? plannedRunConfig(p,entry) : {type:"Footing facile",minutes:20};
   p.runDrafts[key] = {
-    id:uid(), programId:program?.id ?? null, eventId:entry?.id ?? null, config, status:"ready",
+    id:uid(), programId:program?.id ?? null, eventId:entry?.id ?? null, config,
+    ...(entry ? {recommendedConfig:copy(config)} : {}), status:"ready",
     index:0, since:null, end:null, elapsed:0, remaining:0, phases:phasesFor(config), pains:[],
     fields:{date:isoDate(),surface:"Extérieur",distance:entry?.race ? "10" : "",duration:"",moving:"",hr:"",hrMax:"",rpe:"",note:""},
   };
   save();
+}
+
+function openScheduledRun(program,entry) {
+  currentRunKey = draftKey(program.id,"run","",entry.id);
+  hiddenRunKey = null;
+  openRunDraft(P(),currentRunKey,program,entry);
+  navigate("seance");
+  $(".run-card")?.scrollIntoView({block:"start"});
 }
 
 const RUN_TYPES = ["Footing facile","Fractionné","Sortie longue","Compétition 10 km","Test 5 km","Autre"];
@@ -1338,6 +1350,17 @@ function runStats(distance, seconds, moving) {
     + " km/h" + (moving ? " · temps de déplacement" : "");
 }
 
+function runIntensities(config,showDurations) {
+  const phases = new Map(phasesFor(config).map((phase) => [phase.name,phase]));
+  const list = element("ul","","run-intensities");
+  for (const {name,seconds,intensity,count} of phases.values()) {
+    const duration = showDurations && seconds > 0
+      ? " · " + (name === "Effort rapide" ? count + " × " : "") + mmss(seconds) : "";
+    list.append(element("li",name + duration + " · " + intensity));
+  }
+  return list;
+}
+
 function viewRun(p, key, initial) {
   const box = element("section", "", "card run-card stack");
   const heading = element("div", "", "row exercise-title");
@@ -1348,6 +1371,31 @@ function viewRun(p, key, initial) {
     render();
   }, "btn btn-ghost"));
   box.append(heading);
+  const program = p.programs.find((prog) => prog.id === initial.programId);
+  const event = program && planEntries(program).find((entry) => entry.id === initial.eventId);
+  const source = initial.eventId ? "Course programmée" : "Course libre";
+  box.append(element("p",[source,event?.preparatory ? "Séance préparatoire" : "",
+    event ? displayDate(event.date) : ""].filter(Boolean).join(" · "),"muted"));
+  const recommended = event && plannedRunConfig(p,event);
+  const differsFromPlan = (config) => recommended &&
+    Object.entries(recommended).some(([name,value]) => config[name] !== value);
+  const chooseConfig = (usePlan) => transaction((next,profile) => {
+    const draft = profile.runDrafts[key];
+    draft.recommendedConfig = copy(recommended);
+    if (usePlan) {
+      draft.config = copy(recommended);
+      draft.phases = phasesFor(draft.config);
+    }
+  });
+  if (initial.status === "ready" && differsFromPlan(initial.recommendedConfig ?? initial.config)) {
+    box.append(element("p","Les paramètres de ce brouillon diffèrent du programme actuel."),
+      element("h3","Recommandation · " + recommended.type),
+      element("p",entrySummary(p,event),"muted"),
+      runIntensities(recommended,true),
+      button("Charger les paramètres programmés",() => chooseConfig(true),"btn btn-primary"),
+      button("Utiliser les paramètres du brouillon",() => chooseConfig(false)));
+    return box;
+  }
   const read = () => p.runDrafts[key];
   const write = (value) => { p.runDrafts[key] = value; return save(); };
   const change = (action) => {
@@ -1370,6 +1418,7 @@ function viewRun(p, key, initial) {
     const config = initial.config;
     const type = select(RUN_TYPES.map((name) => [name,name]),config.type);
     type.onchange = () => {
+      if (recommended) initial.recommendedConfig ??= copy(recommended);
       const settings = { ...RUN_DEFAULTS, ...p.settings.runIntervals };
       initial.config = type.value === "Fractionné"
         ? {type:type.value,warm:settings.warm,cool:settings.cool,count:5,work:1,recovery:settings.recovery1}
@@ -1380,10 +1429,14 @@ function viewRun(p, key, initial) {
     };
     box.append(field("Type de sortie",type));
     const total = element("p", "", "muted small");
+    const intensity = element("div");
+    const restore = button("Recharger les paramètres programmés",() => chooseConfig(true),"btn btn-ghost");
     const showTotal = () => {
       const min = totalSeconds(config);
       total.textContent = config.open ? "Durée libre · arrêtez le chrono à l’arrivée."
         : "Durée totale · " + mmss(min) + (config.max > config.minutes ? " · plage prévue " + config.minutes + "–" + config.max + " min" : "");
+      if (initial.eventId) intensity.replaceChildren(runIntensities(config,false));
+      restore.hidden = !differsFromPlan(config);
     };
     if (!config.open) {
       const grid = element("div", "", "form-grid");
@@ -1395,6 +1448,7 @@ function viewRun(p, key, initial) {
         const node = input("number",config[k],{min,max,step:k === "count" ? 1 : 0.1,inputmode:"decimal"});
         node.oninput = () => {
           if (node.value !== "" && node.validity.valid) {
+            if (recommended) initial.recommendedConfig ??= copy(recommended);
             config[k] = +node.value;
             initial.phases = phasesFor(config);
             save(); showTotal();
@@ -1409,7 +1463,9 @@ function viewRun(p, key, initial) {
       if ([...box.querySelectorAll("input[type=number]")].some((node) => !node.reportValidity())) return;
       change("start");
     };
-    box.append(total,button("Démarrer la course",start,"btn btn-primary btn-block"));
+    box.append(total);
+    if (initial.eventId) box.append(intensity,restore);
+    box.append(button("Démarrer la course",start,"btn btn-primary btn-block"));
   } else {
     const phase = element("div","","runner-phase");
     const remaining = element("div","","clock num runner-time");
@@ -1610,10 +1666,138 @@ function planStatus(p, program, entry) {
   return entry.date < isoDate() && !entry.optional ? "missed" : "planned";
 }
 
+function runningProgram(p) {
+  const active = programFor(p);
+  if (isHybrid(active)) return active;
+  return p.programs.find((program) => program.id === HYBRID && !program.archived)
+    ?? p.programs.find((program) => !program.archived && isHybrid(program));
+}
+
+function preparationWeeks() {
+  return WEEK_PLAN.map((_,index) => {
+    const date = addDays(START,index * 7);
+    return [date,"Semaine " + (index + 1) + " · " + displayDate(date)];
+  });
+}
+
+function plannedRunConfig(p,entry) {
+  return runConfig(entry,{...RUN_DEFAULTS,...p.settings.runIntervals});
+}
+
+function nextScheduledRun(p,program) {
+  const today = isoDate();
+  const entry = planEntries(program).find((event) => event.kind === "run" &&
+    event.date >= today && planStatus(p,program,event) === "planned");
+  const card = element("section","","card stack");
+  const heading = element("h2","Prochaine course programmée");
+  heading.id = "nextScheduledRun";
+  card.setAttribute("aria-labelledby",heading.id);
+  card.append(heading);
+  if (entry) {
+    card.append(element("p",entry.label + " · " + (entry.date === today ? "Aujourd’hui" : displayDate(entry.date))),
+      element("p",[entry.preparatory ? "Séance préparatoire" : "Semaine " + entry.week,entrySummary(p,entry)]
+        .join(" · "),"muted"));
+    card.append(button("Voir dans le programme",() => scheduledRunSheet(program.id,
+      entry.preparatory ? "preparation" : addDays(START,(entry.week - 1) * 7))));
+  } else card.append(element("p","Aucune course à venir dans le planning.","muted"));
+  return card;
+}
+
+function scheduledRunSheet(programId,selectedWeek) {
+  const p = P(), program = p.programs.find((item) => item.id === programId);
+  const today = isoDate(), weeks = preparationWeeks();
+  const currentWeek = Math.floor(daysBetween(START,today)/7) + 1;
+  const raceDays = daysBetween(today,RACE);
+  const weekLabel = currentWeek < 1 ? "Début du programme le " + displayDate(START)
+    : currentWeek > weeks.length ? "Calendrier des " + weeks.length + " semaines terminé"
+    : "Semaine actuelle " + currentWeek + " sur " + weeks.length;
+  const raceLabel = raceDays > 0 ? raceDays + (raceDays === 1 ? " jour" : " jours") + " avant le 10 km"
+    : raceDays === 0 ? "Compétition 10 km aujourd’hui" : "Date du 10 km passée";
+  const {panel,close} = sheet("Course programmée");
+  const week = select([...weeks,["preparation","Séances préparatoires"]],selectedWeek ??
+    weeks[Math.max(0,Math.min(currentWeek - 1,weeks.length - 1))][0]);
+  const list = element("div","","stack");
+  const runs = planEntries(program).filter((entry) => entry.kind === "run" && entry.status !== "moved");
+  const paint = () => {
+    const number = weeks.findIndex(([date]) => date === week.value) + 1;
+    const entries = runs.filter((entry) => number ? entry.week === number : entry.preparatory);
+    list.replaceChildren();
+    if (!entries.length) list.append(element("p",number ? "Aucune course cette semaine." : "Aucune séance préparatoire.","muted"));
+    for (const entry of entries) {
+      const status = planStatus(p,program,entry);
+      const card = element("article","","card stack");
+      card.append(element("h3",entry.label),
+        element("p",[displayDate(entry.date),entrySummary(p,entry),STATUS[status]].join(" · "),"muted"));
+      if (entry.date !== entry.originalDate && (!entry.fixed || entry.origin)) {
+        card.append(element("p","Reportée du " + displayDate(entry.originalDate),"small muted"));
+      }
+      const actions = element("div","","button-row");
+      if (!["done","partial","skipped"].includes(status)) {
+        actions.append(button("Ouvrir",() => {
+          close();
+          openScheduledRun(program,entry);
+        },"btn btn-primary"));
+      }
+      if (!entry.race && !["done","partial"].includes(status) &&
+          (entry.date !== today || status === "skipped") && (!entry.preparatory || today < START)) {
+        actions.append(button("Reporter à aujourd’hui",() => {
+          const conflict = planConflict(program,entry,today);
+          if (conflict && !confirm("Séance exigeante proche · " + conflict.label + " le " +
+              displayDate(conflict.date) + ". Confirmer le report à aujourd’hui ?")) return;
+          if (!savePlanMove(program,entry,today)) return;
+          close();
+          openScheduledRun(program,{...entry,date:today});
+        }));
+      }
+      if (actions.children.length) card.append(actions);
+      list.append(card);
+    }
+  };
+  week.onchange = paint;
+  panel.append(element("p",weekLabel,"schedule-context"),element("p",raceLabel + " · " + displayDate(RACE),"muted schedule-context"),
+    field("Semaine de préparation",week),list,
+    button("+ Ajouter une séance préparatoire",() => preparatoryRunSheet(programId)));
+  paint();
+}
+
+function preparatoryRunSheet(programId) {
+  const {panel,close} = sheet("Ajouter une séance préparatoire");
+  const lastDate = addDays(START,-1);
+  const date = input("date",[isoDate(),lastDate].sort()[0],{required:"",max:lastDate});
+  const type = select(["Footing facile","Sortie longue","Fractionné"].map((label) => [label,label]),"Footing facile");
+  const minutes = input("number",20,{required:"",min:1,max:240,inputmode:"numeric"});
+  const count = input("number",5,{required:"",min:1,max:60,inputmode:"numeric"});
+  const work = input("number",1,{required:"",min:0.1,max:60,step:0.1,inputmode:"decimal"});
+  const duration = field("Durée (min)",minutes);
+  const intervals = element("div","","form-grid");
+  intervals.append(field("Intervalles",count),field("Effort (min)",work));
+  const paint = () => {
+    const interval = type.value === "Fractionné";
+    duration.hidden = interval;
+    intervals.hidden = !interval;
+  };
+  type.onchange = paint;
+  panel.append(element("p","Choisissez une date avant le " + displayDate(START) + ".","muted"),
+    field("Date",date),field("Type de sortie",type),duration,intervals,
+    button("Ajouter au planning",() => {
+      const interval = type.value === "Fractionné";
+      const fields = interval ? [date,count,work] : [date,minutes];
+      if (fields.some((control) => !control.reportValidity())) return;
+      const success = transaction((next,profile) => {
+        const program = profile.programs.find((item) => item.id === programId);
+        (program.events ??= []).push({id:uid(),kind:"run",preparatory:true,date:date.value,label:type.value,
+          spec:interval ? [+count.value,+work.value] : +minutes.value,
+          interval,long:type.value === "Sortie longue"});
+      },"Séance préparatoire ajoutée");
+      if (success) { close(); scheduledRunSheet(programId,"preparation"); }
+    },"btn btn-primary"));
+  paint();
+}
+
 function entrySummary(p,entry) {
   if (entry.race) return "10 km";
   if (entry.kind !== "run") return entry.light ? "Version allégée" : entry.optional ? "Facultatif" : "";
-  const config = runConfig(entry,{...RUN_DEFAULTS,...p.settings.runIntervals});
+  const config = plannedRunConfig(p,entry);
   return (config.count ? config.count + " × " + config.work + " min · total " : "") + mmss(totalSeconds(config)) +
     (config.max > config.minutes ? "–" + mmss(config.max * 60) : "") + (entry.optional ? " · facultatif" : "");
 }
@@ -1635,9 +1819,7 @@ function viewAgenda() {
     controls.append(previous,caption,next);
     wrap.append(controls);
     if (isHybrid(program)) {
-      const week = select([["","Choisir une semaine"], ...Array.from({length:16},(_,i) => [
-        addDays(START,i*7),"Semaine " + (i+1) + " · " + displayDate(addDays(START,i*7)),
-      ])],agendaWeek);
+      const week = select([["","Choisir une semaine"],...preparationWeeks()],agendaWeek);
       week.setAttribute("aria-label","Semaine de préparation");
       week.onchange = () => { if (week.value) { agendaWeek = week.value; render(); } };
       wrap.append(week);
@@ -1700,9 +1882,20 @@ function adjustWeek(program,n) {
     },"btn btn-primary"));
 }
 
+function savePlanMove(program,entry,date) {
+  return transaction((next,profile) => {
+    const target = profile.programs.find((item) => item.id === program.id);
+    (target.adjustments ??= {})[entry.id] = {date,origin:entry.originalDate};
+    if (entry.kind === "run" && date === isoDate()) {
+      const draft = profile.runDrafts[draftKey(program.id,"run","",entry.id)];
+      if (draft?.status === "ready" && !draft.fields.dateEdited) draft.fields.date = date;
+    }
+  },"Séance reportée");
+}
+
 function replan(program,entry) {
   const {panel,close} = sheet("Replanifier · " + entry.label);
-  const date = input("date",entry.date,{required:""});
+  const date = input("date",entry.date,{required:"",...(entry.preparatory ? {max:addDays(START,-1)} : {})});
   const warning = element("p", "", "small muted");
   const check = () => {
     const conflict = date.value && planConflict(program,entry,date.value);
@@ -1715,7 +1908,7 @@ function replan(program,entry) {
   const start = [isoDate(),entry.date].sort().at(-1);
   for (let i=0;i<8;i++) {
     const option = addDays(start,i);
-    if (option !== entry.date && !planConflict(program,entry,option)) {
+    if (option !== entry.date && (!date.max || option <= date.max) && !planConflict(program,entry,option)) {
       candidates.append(button(displayDate(option), () => { date.value = option; check(); }));
       if (candidates.children.length >= 3) break;
     }
@@ -1723,9 +1916,10 @@ function replan(program,entry) {
   panel.append(field("Nouvelle date",date),candidates,warning,button("Confirmer le report", () => {
     if (!date.reportValidity()) return;
     if (check() && !confirm("Conserver cette date malgré la proximité avec une autre séance exigeante ?")) return;
-    (program.adjustments ??= {})[entry.id] = {date:date.value,origin:entry.originalDate};
+    const previousWeek = agendaWeek;
     agendaWeek = monday(date.value);
-    save(); close(); render();
+    if (savePlanMove(program,entry,date.value)) close();
+    else agendaWeek = previousWeek;
   },"btn btn-primary"));
   check();
 }
@@ -1762,7 +1956,8 @@ function viewHistory() {
   for (const run of [...p.runs].sort((a,b) => b.date-a.date)) {
     const card = element("details","","card");
     const heading = element("summary",fmtDate(run.date) + " · " + run.type + (run.partial ? " · partielle" : ""));
-    card.append(heading,element("p",[run.surface,run.distance != null ? run.distance + " km" : "",mmss(run.seconds)].filter(Boolean).join(" · ")),
+    card.append(heading,element("p",[run.eventId ? "Course programmée" : "Course libre",run.surface,
+      run.distance != null ? run.distance + " km" : "",mmss(run.seconds)].filter(Boolean).join(" · ")),
       element("p",runStats(run.distance,run.seconds,run.moving),"small muted"));
     if (run.hr != null || run.hrMax != null || run.rpe != null) card.append(element("p",[
       run.hr != null ? run.hr + " bpm moy." : "",run.hrMax != null ? run.hrMax + " bpm max." : "",run.rpe != null ? "Effort " + run.rpe + "/10" : "",
