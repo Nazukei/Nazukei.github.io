@@ -1,5 +1,5 @@
 const PREFIX = "suivi-sportif-shell-";
-const CACHE = PREFIX + "2.0.0";
+const CACHE = PREFIX + "2.1.0";
 const SHELL = [
   "./", "./index.html", "./manifest.webmanifest", "./icons/app-192.png",
   "./icons/app-512.png", "./icons/maskable-512.png",

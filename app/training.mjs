@@ -157,6 +157,10 @@ export function planEntries(program) {
     });
   }
   for (const event of program.events ?? []) {
+    if (event.kind === "run" && event.preparatory) {
+      entries.push(event);
+      continue;
+    }
     const session = program.sessions.find((s) => s.id === event.sessionId);
     if (session) entries.push({...event, kind:"strength", label:session.name});
   }
